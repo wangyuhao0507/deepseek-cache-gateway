@@ -5,6 +5,9 @@
 
 **L0/L1 Prefix Cache Optimizer for DeepSeek API with Real-time Monitor Dashboard**
 
+[![Cache Hit Rate: 99.9%](https://img.shields.io/badge/Cache_Hit_Rate-99.9%25-brightgreen)](https://github.com/wangyuhao0507/deepseek-cache-gateway)
+[![Token Cost: ~1/10 of Original](https://img.shields.io/badge/Token_Cost-1/10_of_Original-1e88e5)](https://github.com/wangyuhao0507/deepseek-cache-gateway)
+[![TUI Monitor Included](https://img.shields.io/badge/TUI_Monitor-Included-4caf50)](https://github.com/wangyuhao0507/deepseek-cache-gateway)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
