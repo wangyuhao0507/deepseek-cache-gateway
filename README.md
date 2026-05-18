@@ -1,3 +1,6 @@
+[![Hit Rate](https://img.shields.io/badge/Cache_Hit_Rate-99.9%25-brightgreen)](https://github.com/wangyuhao0507/deepseek-cache-gateway)
+[![Cost Saving](https://img.shields.io/badge/Token_Cost-1/10_of_Original-1e88e5)](https://github.com/wangyuhao0507/deepseek-cache-gateway)
+[![Runtime](https://img.shields.io/badge/TUI_Monitor-Included-4caf50)](https://github.com/wangyuhao0507/deepseek-cache-gateway)
 # DeepSeek Cache Gateway
 
 **L0/L1 Prefix Cache Optimizer for DeepSeek API with Real-time Monitor Dashboard**
