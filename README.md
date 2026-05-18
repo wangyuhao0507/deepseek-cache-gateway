@@ -209,6 +209,10 @@ MIT License - see [LICENSE](LICENSE) file for details.
 
 This project is not affiliated with DeepSeek or QwenPaw. It's an independent open-source optimization tool.
 
+## 🙏 Acknowledgements
+
+本项目在核心思路上受到 [reasonix](https://github.com/esengine/reasonix) 的 **Cache-First Loop** 理论启发，但实现完全独立（Python + FastAPI），并非 Reasonix 的 Fork 或直接修改版本。
+
 ---
 
 **Made with ❤️ by the community**
