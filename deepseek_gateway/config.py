@@ -5,7 +5,7 @@ import os
 import json
 import logging
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 from dataclasses import dataclass, field, asdict
 
 logger = logging.getLogger(__name__)
@@ -45,6 +45,14 @@ class GatewayConfig:
     # Daemon (Windows: 隐藏窗口, Linux: 后台进程)
     daemon: bool = False
 
+    # Router
+    router_enabled: bool = True
+    router_default_model: str = "deepseek-v4-flash"
+    router_fallback_on_cooldown: bool = True
+    router_fallback_on_rate_limit: bool = True
+    router_models: list = field(default_factory=list)
+    router_rules: list = field(default_factory=list)
+
     @classmethod
     def default(cls) -> "GatewayConfig":
         return cls()
@@ -62,6 +70,8 @@ def _merge_env(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "MONITOR_REFRESH":    ("refresh_interval", float),
         "WARMUP_ENABLED":     ("warmup_enabled", lambda v: v.lower() in ("1", "true", "yes")),
         "WARMUP_INTERVAL":    ("warmup_interval", int),
+        "ROUTER_ENABLED":     ("router_enabled", lambda v: v.lower() in ("1", "true", "yes")),
+        "ROUTER_DEFAULT_MODEL": ("router_default_model", str),
     }
     for env_key, (cfg_key, cast_fn) in env_map.items():
         val = os.environ.get(env_key)
@@ -98,16 +108,23 @@ def load_config(path: Optional[str] = None) -> GatewayConfig:
                 found_path = p
                 break
 
+    router_raw: Dict[str, Any] = {}
+
     if found_path and found_path.exists():
         try:
             import yaml
             with open(found_path, "r", encoding="utf-8") as f:
                 file_cfg = yaml.safe_load(f) or {}
-            # 展平嵌套 dict → 扁平 key
+            # 先取出 router 块（不参与展平）
+            router_raw = file_cfg.pop("router", {})
+
+            # 展平其余嵌套 dict → 扁平 key
             for section, values in file_cfg.items():
                 if isinstance(values, dict):
                     for k, v in values.items():
                         cfg_dict[k] = v
+                elif isinstance(values, list):
+                    cfg_dict[section] = values
                 else:
                     cfg_dict[section] = values
             logger.info(f"已加载配置文件: {found_path}")
@@ -121,7 +138,12 @@ def load_config(path: Optional[str] = None) -> GatewayConfig:
     # ── 2. 环境变量覆盖 ──────────────────────────────────
     cfg_dict = _merge_env(cfg_dict)
 
-    # ── 3. 合并到 dataclass ────────────────────────────────
+    # ── 3. 将嵌套的 router 配置映射到扁平字段 ─────────────
+    if isinstance(router_raw, dict):
+        for k, v in router_raw.items():
+            cfg_dict[f"router_{k}"] = v
+
+    # ── 4. 合并到 dataclass ────────────────────────────────
     defaults = asdict(GatewayConfig.default())
     merged = {**defaults, **cfg_dict}
     # 只保留 dataclass 中定义的字段

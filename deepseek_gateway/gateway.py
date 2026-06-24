@@ -18,18 +18,42 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .reorder import reorder_messages, compute_cache_key
 from .config import GatewayConfig, load_config
+from .router import RouterEngine, router_from_config
 
 logger = logging.getLogger(__name__)
 
 # ── 全局配置 ────────────────────────────────────────────────
 _global_config: Optional[GatewayConfig] = None
 """模块级全局配置，由 init_gateway() 设置，方便外部直接导入 app 时使用"""
+_router_engine: Optional[RouterEngine] = None
+"""智能路由引擎实例"""
 
 
 def init_gateway(config: GatewayConfig):
     """初始化网关全局状态（在 uvicorn 启动前调用）"""
-    global _global_config
+    global _global_config, _router_engine
     _global_config = config
+
+    # 初始化路由引擎
+    router_cfg = {
+        "enabled": config.router_enabled,
+        "default_model": config.router_default_model,
+        "fallback_on_cooldown": config.router_fallback_on_cooldown,
+        "fallback_on_rate_limit": config.router_fallback_on_rate_limit,
+        "models": config.router_models,
+        "rules": config.router_rules,
+    }
+    _router_engine = router_from_config(router_cfg)
+    if _router_engine.config.enabled:
+        logger.info(
+            f"[Router] 已启用 | 默认={config.router_default_model} | "
+            f"{len(config.router_models)} 模型 | {len(config.router_rules)} 规则"
+        )
+
+
+def get_router() -> RouterEngine:
+    assert _router_engine is not None, "路由引擎未初始化"
+    return _router_engine
 
 
 def get_config() -> GatewayConfig:
@@ -339,10 +363,24 @@ app.add_middleware(
 @app.on_event("startup")
 async def on_startup():
     """应用启动时：预热缓存 + 启动保持激活定时器"""
-    global _global_config
+    global _global_config, _router_engine
     if _global_config is None:
         _global_config = load_config()
         logger.info("未调用 init_gateway()，已自动加载配置")
+
+    # 如果路由引擎未初始化，自动初始化
+    if _router_engine is None:
+        router_cfg = {
+            "enabled": _global_config.router_enabled,
+            "default_model": _global_config.router_default_model,
+            "fallback_on_cooldown": _global_config.router_fallback_on_cooldown,
+            "fallback_on_rate_limit": _global_config.router_fallback_on_rate_limit,
+            "models": _global_config.router_models,
+            "rules": _global_config.router_rules,
+        }
+        _router_engine = router_from_config(router_cfg)
+        if _router_engine and _router_engine.config.enabled:
+            logger.info(f"[Router] 已自动初始化 | 默认={_global_config.router_default_model}")
 
     cfg = get_config()
 
@@ -382,6 +420,34 @@ async def health():
 async def metrics():
     """返回缓存统计指标（供监控面板使用）"""
     return metrics_store.snapshot()
+
+
+@app.get("/router-status")
+async def router_status():
+    """返回路由引擎状态"""
+    router = get_router()
+    return {
+        "enabled": router.config.enabled,
+        "default_model": router.config.default_model,
+        "cooldowns": router.active_cooldowns(),
+        "models": [
+            {
+                "name": m.name,
+                "tier": m.tier,
+                "rpm_limit": m.rpm,
+                "rpm_usage": router.rate_usage(m.name),
+            }
+            for m in router.config.models
+        ],
+        "rules": [
+            {
+                "name": r.name,
+                "action": r.action,
+                "route_to": r.route_to,
+            }
+            for r in router.config.rules
+        ],
+    }
 
 
 @app.get("/v1/models")
@@ -442,6 +508,35 @@ async def proxy_chat_completions(request: Request):
     # 转换消息格式（处理 AgentScope 自定义格式）
     converted_messages = _convert_agentscope_message_format(original_messages)
 
+    # ── 智能路由 ──────────────────────────────────────────
+    router = get_router()
+    target_model = router.route(body)
+    original_client_model = body.get("model", "")
+
+    if target_model == "__blocked__":
+        logger.warning(f"[Gateway] 请求被路由规则阻止")
+        raise HTTPException(status_code=403, detail="Request blocked by routing rule")
+
+    # 确定最终请求参数（模型名、API Key、API URL）
+    target_api_key = cfg.api_key
+    target_api_url = cfg.api_url
+
+    # 查找路由模型定义，看是否有独立的 api_key/api_url
+    for m in router.config.models:
+        if m.name == target_model:
+            if m.api_key:
+                target_api_key = m.api_key
+            if m.api_url:
+                target_api_url = m.api_url
+            break
+
+    body["model"] = target_model
+    est_tokens = sum(len(str(m.get('content', ''))) for m in converted_messages)
+    logger.info(
+        f"[Router] {original_client_model or 'auto'} → {target_model} "
+        f"(est_tokens={est_tokens})"
+    )
+
     # 计算缓存键（用于监控）
     cache_key = compute_cache_key(converted_messages, tools) if _should_sample() else None
 
@@ -449,13 +544,9 @@ async def proxy_chat_completions(request: Request):
     reordered_messages = reorder_messages(converted_messages, tools)
     body["messages"] = reordered_messages
 
-    # 如果客户端没传 model，用配置中的默认模型
-    if not body.get("model"):
-        body["model"] = cfg.model
-
     # 构建转发请求头
     headers = {
-        "Authorization": f"Bearer {cfg.api_key}",
+        "Authorization": f"Bearer {target_api_key}",
         "Content-Type": "application/json",
     }
 
@@ -465,22 +556,23 @@ async def proxy_chat_completions(request: Request):
 
     try:
         resp = await session.post(
-            cfg.api_url,
+            target_api_url,
             json=body,
             headers=headers,
         )
 
         if resp.status != 200:
             error_body = await resp.text()
-            logger.error(f"[Gateway] DeepSeek 返回错误 {resp.status}: {error_body[:500]}")
+            logger.error(f"[Gateway] {target_model} 返回错误 {resp.status}: {error_body[:200]}")
+            router.report_failure(target_model)
             await session.close()
             raise HTTPException(
                 status_code=resp.status,
-                detail=f"DeepSeek API error: {error_body[:500]}"
+                detail=f"{target_model} API error: {error_body[:500]}"
             )
 
         if is_stream:
-            generator = _stream_generator(resp, start_time, cache_key, session)
+            generator = _stream_generator(resp, start_time, cache_key, session, target_model, router)
             return StreamingResponse(
                 generator,
                 media_type="text/event-stream",
@@ -489,12 +581,15 @@ async def proxy_chat_completions(request: Request):
                     "Connection": "keep-alive",
                     "X-Accel-Buffering": "no",
                     "X-Cache-Key": cache_key or "",
+                    "X-Routed-Model": target_model,
                 }
             )
         else:
             response_body = await resp.read()
             elapsed = time.time() - start_time
             await session.close()
+
+            router.report_success(target_model)
 
             if cache_key:
                 _log_response_metrics(response_body, elapsed, cache_key)
@@ -506,23 +601,27 @@ async def proxy_chat_completions(request: Request):
                 headers={
                     "X-Response-Time": f"{elapsed:.3f}s",
                     "X-Cache-Key": cache_key or "",
+                    "X-Routed-Model": target_model,
                 }
             )
 
     except aiohttp.ClientError as e:
         await session.close()
-        logger.error(f"[Gateway] 转发失败: {e}")
+        router.report_failure(target_model)
+        logger.error(f"[Gateway] 转发失败 ({target_model}): {e}")
         raise HTTPException(status_code=502, detail=f"Upstream error: {str(e)}")
     except HTTPException:
         await session.close()
         raise
     except Exception as e:
         await session.close()
+        router.report_failure(target_model)
         logger.error(f"[Gateway] 未知错误: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Internal error: {str(e)}")
 
 
-async def _stream_generator(response, start_time: float, cache_key: Optional[str], session):
+async def _stream_generator(response, start_time: float, cache_key: Optional[str],
+                            session, model_name: str = "", router=None):
     """流式响应生成器"""
     buffer = ""
     try:
@@ -533,11 +632,17 @@ async def _stream_generator(response, start_time: float, cache_key: Optional[str
         elapsed = time.time() - start_time
         if cache_key:
             _log_stream_metrics(buffer, elapsed, cache_key)
+        if router:
+            router.report_success(model_name)
         logger.info(f"[Gateway] 流式响应正常结束: 耗时 {elapsed:.2f}s")
 
     except aiohttp.ClientError as e:
+        if router:
+            router.report_failure(model_name)
         logger.warning(f"[Gateway] 流式传输中断 (客户端可能断开): {e}")
     except Exception as e:
+        if router:
+            router.report_failure(model_name)
         logger.error(f"[Gateway] 流式传输错误: {e}", exc_info=True)
     finally:
         try:
@@ -604,6 +709,7 @@ def _log_stream_metrics(buffer: str, elapsed: float, cache_key: str):
             prompt_tokens = usage.get("prompt_tokens", 0)
             completion_tokens = usage.get("completion_tokens", 0)
             cache_hit_tokens = usage.get("prompt_cache_hit_tokens", 0)
+            hit_rate = (cache_hit_tokens / prompt_tokens * 100) if prompt_tokens > 0 else 0
 
             logger.info(
                 f"[Metrics-Stream] key={cache_key[:12]}... | "
