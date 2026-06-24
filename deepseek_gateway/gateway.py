@@ -6,6 +6,7 @@ import time
 import logging
 import json
 import threading
+import asyncio
 from collections import deque
 from datetime import datetime
 from typing import Optional, List, Dict, Any
@@ -16,13 +17,30 @@ from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from .reorder import reorder_messages, compute_cache_key
+from .config import GatewayConfig, load_config
 
 logger = logging.getLogger(__name__)
 
+# ── 全局配置 ────────────────────────────────────────────────
+_global_config: Optional[GatewayConfig] = None
+"""模块级全局配置，由 init_gateway() 设置，方便外部直接导入 app 时使用"""
 
+
+def init_gateway(config: GatewayConfig):
+    """初始化网关全局状态（在 uvicorn 启动前调用）"""
+    global _global_config
+    _global_config = config
+
+
+def get_config() -> GatewayConfig:
+    assert _global_config is not None, "请先调用 init_gateway(config)"
+    return _global_config
+
+
+# ── 指标存储 ────────────────────────────────────────────────
 class MetricsStore:
     """线程安全的内存指标存储"""
-    
+
     def __init__(self, max_recent: int = 50):
         self._lock = threading.Lock()
         self._recent: deque = deque(maxlen=max_recent)
@@ -34,10 +52,10 @@ class MetricsStore:
         self.total_cache_hit_tokens = 0
         self.total_time = 0.0
         self.start_time = time.time()
-    
+
     def record(self, status: str, elapsed: float,
-                prompt_tokens: int = 0, completion_tokens: int = 0,
-                cache_hit_tokens: int = 0):
+               prompt_tokens: int = 0, completion_tokens: int = 0,
+               cache_hit_tokens: int = 0):
         with self._lock:
             self.total_requests += 1
             if status == "ok":
@@ -48,9 +66,9 @@ class MetricsStore:
             self.total_completion_tokens += completion_tokens
             self.total_cache_hit_tokens += cache_hit_tokens
             self.total_time += elapsed
-            
+
             hit_rate = (cache_hit_tokens / prompt_tokens * 100) if prompt_tokens > 0 else 0
-            
+
             self._recent.append({
                 "timestamp": datetime.now().isoformat(),
                 "time": round(elapsed, 2),
@@ -60,21 +78,21 @@ class MetricsStore:
                 "hit_rate": round(hit_rate, 1),
                 "status": status,
             })
-    
+
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
             recent_list = list(self._recent)
-            
+
             avg_hit = 0.0
             avg_t = 0.0
             if recent_list:
                 avg_hit = sum(r["hit_rate"] for r in recent_list) / len(recent_list)
                 avg_t = sum(r["time"] for r in recent_list) / len(recent_list)
-            
+
             overall_rate = 0.0
             if self.total_prompt_tokens > 0:
                 overall_rate = self.total_cache_hit_tokens / self.total_prompt_tokens * 100
-            
+
             return {
                 "total_requests": self.total_requests,
                 "success_requests": self.success_requests,
@@ -93,81 +111,80 @@ class MetricsStore:
 metrics_store = MetricsStore()
 
 
+# ── 消息格式转换 ────────────────────────────────────────────
 def _convert_agentscope_message_format(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     消息格式兼容层：智能检测并处理不同来源的消息格式
-    
+
     核心原则：
     - QwenPaw 通过 OpenAI SDK 发送的请求已经是标准 OpenAI 格式，直接透传
     - 只有当检测到 AgentScope 原始格式时才做转换
     - 保留所有原始字段（tool_call_id, tool_calls, name 等）
-    
+
     标准OpenAI格式（QwenPaw/OpenAI SDK 发出的）:
       {"role": "system/user/assistant/tool", "content": str|None|list, ...}
       {"role": "assistant", "content": ..., "tool_calls": [...]}
       {"role": "tool", "tool_call_id": "...", "content": ..., "name": "..."}
-    
+
     AgentScope 原始格式（较少见，但可能出现在某些场景）:
       {"role": "...", "content": [{"type": "text", "text": "..."},
                                 {"type": "tool_use", "id": "...", ...},
                                 {"type": "tool_result", "id": "...", ...}]}
     """
     converted = []
-    
+
     for msg in messages:
         if not isinstance(msg, dict):
             continue
-        
+
         # ===== 快速路径：已包含 OpenAI 特有字段 → 直接透传 =====
         if "tool_call_id" in msg or "tool_calls" in msg:
             converted.append(msg)
             continue
-        
+
         role = msg.get("role", "")
         raw_content = msg.get("content")
-        
+
         # content 是非列表类型（字符串/None）→ 标准格式，透传
         if not isinstance(raw_content, list):
             converted.append(msg)
             continue
-        
+
         # content 是列表 → 可能需要转换（AgentScope block 格式或 OpenAI 多模态）
-        # 检查是否为 AgentScope 特有的 block 类型
         has_agentscope_blocks = False
         for block in raw_content:
             if isinstance(block, dict) and block.get("type") in ("tool_use", "tool_result", "thinking"):
                 has_agentscope_blocks = True
                 break
-        
+
         if not has_agentscope_blocks:
-            # 是 OpenAI 多模态格式（如 image_url, input_audio 等），直接透传
             converted.append(msg)
             continue
-        
+
         # ===== AgentScope block 格式转换 =====
         content_blocks = []
         tool_calls = []
         tool_result_msgs = []
-        
+
         for block in raw_content:
             if not isinstance(block, dict):
                 continue
-            
+
             typ = block.get("type", "")
-            
+
             if typ == "text":
                 text_val = block.get("text", "")
                 if text_val is not None:
                     content_blocks.append(text_val)
-            
+
             elif typ == "thinking":
                 continue
-            
+
             elif typ == "tool_use":
                 tc_id = block.get("id", "")
                 tc_name = block.get("name", "")
                 tc_input = block.get("input", {})
-                
+
                 if tc_id and tc_name:
                     tool_calls.append({
                         "id": tc_id,
@@ -177,12 +194,12 @@ def _convert_agentscope_message_format(messages: List[Dict[str, Any]]) -> List[D
                             "arguments": json.dumps(tc_input, ensure_ascii=False),
                         },
                     })
-            
+
             elif typ == "tool_result":
                 tr_id = block.get("id", "")
                 tr_name = block.get("name", "")
                 tr_output = block.get("output", [])
-                
+
                 textual_output = ""
                 if isinstance(tr_output, list):
                     texts = []
@@ -194,7 +211,7 @@ def _convert_agentscope_message_format(messages: List[Dict[str, Any]]) -> List[D
                     textual_output = "\n".join(texts)
                 elif isinstance(tr_output, str):
                     textual_output = tr_output
-                
+
                 if tr_id:
                     tool_result_msgs.append({
                         "role": "tool",
@@ -202,65 +219,114 @@ def _convert_agentscope_message_format(messages: List[Dict[str, Any]]) -> List[D
                         "content": textual_output,
                         "name": tr_name or None,
                     })
-            
+
             elif typ in ("image", "audio"):
                 content_blocks.append(f"[{typ} content omitted]")
-        
-        # 插入 tool 结果
+
         for tr_msg in tool_result_msgs:
             converted.append(tr_msg)
-        
-        # 构建当前消息，保留原始消息的其他字段
+
         new_msg: Dict[str, Any] = {"role": role}
-        
-        # 保留原始消息中的非内容字段（如 name）
+
         for k, v in msg.items():
             if k not in ("role", "content") and v is not None:
                 new_msg[k] = v
-        
+
         if content_blocks:
             new_msg["content"] = "\n".join(content_blocks)
         elif not tool_calls:
             new_msg["content"] = None
-        
+
         if tool_calls:
             new_msg["tool_calls"] = tool_calls
             if not new_msg.get("content"):
                 new_msg["content"] = ""
-        
+
         if new_msg.get("content") or new_msg.get("tool_calls"):
             new_msg = {k: v for k, v in new_msg.items() if v is not None}
             converted.append(new_msg)
-    
+
     return converted
 
 
-def _log_request_body(body: Dict[str, Any]) -> None:
-    """打印请求体的详细信息（用于调试）"""
-    logger.info("=" * 80)
-    logger.info("【入站请求详情】")
-    logger.info(f"  Model: {body.get('model')}")
-    logger.info(f"  Stream: {body.get('stream')}")
-    logger.info(f"  Tools: {'有' if body.get('tools') else '无'}")
-    
-    messages = body.get("messages", [])
-    logger.info(f"  Messages 数量: {len(messages)}")
-    for i, msg in enumerate(messages):
-        logger.info(f"  [{i}] Role: {msg.get('role')}")
-        content_preview = str(msg.get('content', ''))[:100]
-        logger.info(f"      Content (预览): {content_preview}")
-        if isinstance(msg.get('content'), list):
-            logger.info(f"      Content 类型: 列表 (长度 {len(msg['content'])})")
-    logger.info("=" * 80)
+# ── 缓存预热引擎 ────────────────────────────────────────────
+_warmup_task: Optional[asyncio.Task] = None
 
 
+async def _warmup_single(session: aiohttp.ClientSession, cfg: GatewayConfig) -> bool:
+    """发送一条预热请求到 DeepSeek"""
+    warmup_messages = [
+        {"role": "system", "content": cfg.warmup_system_prompt or "You are a helpful assistant."},
+        {"role": "user", "content": "."},
+    ]
+    body = {
+        "model": cfg.model,
+        "messages": warmup_messages,
+        "stream": False,
+        "max_tokens": 1,
+    }
+    headers = {
+        "Authorization": f"Bearer {cfg.api_key}",
+        "Content-Type": "application/json",
+    }
+    try:
+        resp = await session.post(cfg.api_url, json=body, headers=headers, timeout=aiohttp.ClientTimeout(total=60))
+        if resp.status == 200:
+            data = await resp.json()
+            usage = data.get("usage", {})
+            hit = usage.get("prompt_cache_hit_tokens", 0)
+            total = usage.get("prompt_tokens", 0)
+            logger.info(f"[预热] 缓存预热成功: prompt={total}, hit={hit}, rate={hit/max(total,1)*100:.1f}%")
+            return True
+        else:
+            logger.warning(f"[预热] DeepSeek 返回 {resp.status}")
+            return False
+    except Exception as e:
+        logger.debug(f"[预热] 请求失败: {e}")
+        return False
+
+
+async def warmup_cache():
+    """执行一次缓存预热"""
+    cfg = get_config()
+    if not cfg.warmup_enabled or not cfg.api_key:
+        return
+
+    logger.info("[预热] 开始缓存预热...")
+    async with aiohttp.ClientSession() as session:
+        ok = await _warmup_single(session, cfg)
+        if ok:
+            logger.info("[预热] 缓存预热完成 ✅")
+        else:
+            logger.warning("[预热] 缓存预热失败（不影响网关正常工作）")
+
+
+async def cache_keepalive_loop():
+    """
+    定时刷新缓存的后台任务。
+    每 `warmup_interval` 秒发一次预热请求，防止缓存过期。
+    """
+    cfg = get_config()
+    if not cfg.warmup_enabled or cfg.warmup_interval <= 0:
+        return
+
+    logger.info(f"[预热] 缓存保持激活: 每 {cfg.warmup_interval}s 刷新一次")
+    async with aiohttp.ClientSession() as session:
+        while True:
+            await asyncio.sleep(cfg.warmup_interval)
+            ok = await _warmup_single(session, cfg)
+            if ok:
+                logger.debug("[预热] 缓存保持激活成功")
+
+
+# ── FastAPI 应用 ──────────────────────────────────────────
 app = FastAPI(
     title="DeepSeek Cache Gateway",
     description="L0/L1 缓存优化的 DeepSeek API 网关",
     version="0.3.0",
 )
 
-# CORS 支持
+# CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -269,25 +335,46 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 配置
-DEEPSEEK_API_URL = os.environ.get(
-    "DEEPSEEK_API_URL",
-    "https://api.deepseek.com/v1/chat/completions"
-)
-API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
-GATEWAY_PORT = int(os.environ.get("GATEWAY_PORT", "8080"))
 
-# 监控采样率 (0.0 ~ 1.0)
-MONITOR_SAMPLE_RATE = float(os.environ.get("MONITOR_SAMPLE_RATE", "0.1"))
+@app.on_event("startup")
+async def on_startup():
+    """应用启动时：预热缓存 + 启动保持激活定时器"""
+    global _global_config
+    if _global_config is None:
+        _global_config = load_config()
+        logger.info("未调用 init_gateway()，已自动加载配置")
+
+    cfg = get_config()
+
+    # 预热
+    if cfg.warmup_enabled:
+        await warmup_cache()
+        # 定时刷新
+        global _warmup_task
+        _warmup_task = asyncio.create_task(cache_keepalive_loop())
+
+    logger.info(f"Gateway 就绪 | port={cfg.port} | model={cfg.model} | warmup={'开' if cfg.warmup_enabled else '关'}")
+
+
+@app.on_event("shutdown")
+async def on_shutdown():
+    global _warmup_task
+    if _warmup_task:
+        _warmup_task.cancel()
+        _warmup_task = None
 
 
 @app.get("/health")
 async def health():
     """健康检查端点"""
+    cfg = get_config()
+    from . import __version__
     return {
         "status": "ok",
         "service": "deepseek-cache-gateway",
-        "version": "0.3.0"
+        "version": __version__,
+        "model": cfg.model,
+        "warmup": cfg.warmup_enabled,
     }
 
 
@@ -297,11 +384,28 @@ async def metrics():
     return metrics_store.snapshot()
 
 
+@app.get("/v1/models")
+async def list_models():
+    """列出可用模型（兼容 OpenAI 客户端）"""
+    cfg = get_config()
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": cfg.model,
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": "deepseek",
+            }
+        ]
+    }
+
+
 @app.post("/v1/chat/completions")
 async def proxy_chat_completions(request: Request):
     """
     代理 /v1/chat/completions 请求
-    
+
     流程：
     1. 接收客户端请求
     2. 提取 messages 和 tools
@@ -310,6 +414,7 @@ async def proxy_chat_completions(request: Request):
     5. 转发到 DeepSeek 官方 API
     6. 返回响应（支持流式和非流式）
     """
+    cfg = get_config()
     start_time = time.time()
 
     try:
@@ -318,9 +423,6 @@ async def proxy_chat_completions(request: Request):
         logger.error(f"[Gateway] JSON 解析失败: {e}")
         raise HTTPException(status_code=400, detail=f"Invalid JSON: {e}")
 
-    # 打印请求详情（调试用）
-    _log_request_body(body)
-    
     # 提取关键参数
     original_messages = body.get("messages", [])
     tools = body.get("tools")
@@ -330,13 +432,13 @@ async def proxy_chat_completions(request: Request):
         f"[Gateway] 收到请求: msgs={len(original_messages)}, "
         f"tools={'yes' if tools else 'no'}, stream={is_stream}"
     )
-    
+
     # 处理特殊情况：如果 body 中有 "input" 字段而没有 "messages"
     if not original_messages and "input" in body:
         logger.info("[Gateway] 检测到使用 'input' 而非 'messages' 字段，尝试转换")
         original_messages = body["input"]
         body["messages"] = original_messages
-    
+
     # 转换消息格式（处理 AgentScope 自定义格式）
     converted_messages = _convert_agentscope_message_format(original_messages)
 
@@ -347,19 +449,23 @@ async def proxy_chat_completions(request: Request):
     reordered_messages = reorder_messages(converted_messages, tools)
     body["messages"] = reordered_messages
 
+    # 如果客户端没传 model，用配置中的默认模型
+    if not body.get("model"):
+        body["model"] = cfg.model
+
     # 构建转发请求头
     headers = {
-        "Authorization": f"Bearer {API_KEY}",
+        "Authorization": f"Bearer {cfg.api_key}",
         "Content-Type": "application/json",
     }
 
-    # 创建独立的 ClientSession（不在 async with 中，避免生命周期问题）
+    # 创建独立 ClientSession
     timeout = aiohttp.ClientTimeout(total=300, connect=30)
     session = aiohttp.ClientSession(timeout=timeout)
-    
+
     try:
         resp = await session.post(
-            DEEPSEEK_API_URL,
+            cfg.api_url,
             json=body,
             headers=headers,
         )
@@ -374,8 +480,6 @@ async def proxy_chat_completions(request: Request):
             )
 
         if is_stream:
-            # ===== 流式响应 =====
-            # 关键：不使用 async with，让 response 的生命周期由 StreamingResponse 管理
             generator = _stream_generator(resp, start_time, cache_key, session)
             return StreamingResponse(
                 generator,
@@ -383,18 +487,15 @@ async def proxy_chat_completions(request: Request):
                 headers={
                     "Cache-Control": "no-cache",
                     "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no",  # 禁用 nginx 缓冲
+                    "X-Accel-Buffering": "no",
                     "X-Cache-Key": cache_key or "",
                 }
             )
         else:
-            # ===== 非流式响应 =====
             response_body = await resp.read()
             elapsed = time.time() - start_time
-            
             await session.close()
 
-            # 记录监控信息
             if cache_key:
                 _log_response_metrics(response_body, elapsed, cache_key)
 
@@ -411,38 +512,24 @@ async def proxy_chat_completions(request: Request):
     except aiohttp.ClientError as e:
         await session.close()
         logger.error(f"[Gateway] 转发失败: {e}")
-        raise HTTPException(
-            status_code=502,
-            detail=f"Upstream error: {str(e)}"
-        )
+        raise HTTPException(status_code=502, detail=f"Upstream error: {str(e)}")
     except HTTPException:
         await session.close()
         raise
     except Exception as e:
         await session.close()
         logger.error(f"[Gateway] 未知错误: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Internal error: {str(e)}"
-        )
+        raise HTTPException(status_code=500, detail=f"Internal error: {str(e)}")
 
 
 async def _stream_generator(response, start_time: float, cache_key: Optional[str], session):
-    """
-    流式响应生成器
-    
-    关键改进：
-    - 接收 session 参数，确保在流结束后正确关闭连接
-    - 使用 iter_any() 逐块转发，保持原始字节不变
-    - 在 finally 中确保清理资源
-    """
+    """流式响应生成器"""
     buffer = ""
     try:
         async for chunk in response.content.iter_any():
             yield chunk
             buffer += chunk.decode("utf-8", errors="ignore")
 
-        # 流正常结束时记录指标
         elapsed = time.time() - start_time
         if cache_key:
             _log_stream_metrics(buffer, elapsed, cache_key)
@@ -453,7 +540,6 @@ async def _stream_generator(response, start_time: float, cache_key: Optional[str
     except Exception as e:
         logger.error(f"[Gateway] 流式传输错误: {e}", exc_info=True)
     finally:
-        # 确保清理资源
         try:
             response.release()
         except:
@@ -462,13 +548,13 @@ async def _stream_generator(response, start_time: float, cache_key: Optional[str
             await session.close()
         except:
             pass
-        logger.debug("[Gateway] 流式资源已释放")
 
 
 def _should_sample() -> bool:
     """判断是否应该采样记录此请求"""
     import random
-    return random.random() < MONITOR_SAMPLE_RATE
+    cfg = get_config()
+    return random.random() < cfg.sample_rate
 
 
 def _log_response_metrics(response_body: bytes, elapsed: float, cache_key: str):
@@ -476,20 +562,20 @@ def _log_response_metrics(response_body: bytes, elapsed: float, cache_key: str):
     try:
         data = json.loads(response_body)
         usage = data.get("usage", {})
-        
+
         prompt_tokens = usage.get("prompt_tokens", 0)
         completion_tokens = usage.get("completion_tokens", 0)
         cache_hit_tokens = usage.get("prompt_cache_hit_tokens", 0)
-        
+
         hit_rate = (cache_hit_tokens / prompt_tokens * 100) if prompt_tokens > 0 else 0
-        
+
         logger.info(
             f"[Metrics] key={cache_key[:12]}... | "
             f"time={elapsed:.2f}s | "
             f"tokens={prompt_tokens}+{completion_tokens} | "
             f"cache_hit={cache_hit_tokens} ({hit_rate:.1f}%)"
         )
-        
+
         metrics_store.record(
             status="ok",
             elapsed=elapsed,
@@ -510,24 +596,22 @@ def _log_stream_metrics(buffer: str, elapsed: float, cache_key: str):
             if line.startswith("data: ") and line != "data: [DONE]":
                 last_data = line[6:]
                 break
-        
+
         if last_data:
             data = json.loads(last_data)
             usage = data.get("usage", {})
-            
+
             prompt_tokens = usage.get("prompt_tokens", 0)
             completion_tokens = usage.get("completion_tokens", 0)
             cache_hit_tokens = usage.get("prompt_cache_hit_tokens", 0)
-            
-            hit_rate = (cache_hit_tokens / prompt_tokens * 100) if prompt_tokens > 0 else 0
-            
+
             logger.info(
                 f"[Metrics-Stream] key={cache_key[:12]}... | "
                 f"time={elapsed:.2f}s | "
                 f"tokens={prompt_tokens}+{completion_tokens} | "
                 f"cache_hit={cache_hit_tokens} ({hit_rate:.1f}%)"
             )
-            
+
             metrics_store.record(
                 status="ok",
                 elapsed=elapsed,
@@ -541,8 +625,13 @@ def _log_stream_metrics(buffer: str, elapsed: float, cache_key: str):
 
 if __name__ == "__main__":
     import uvicorn
+
+    # 独立运行时的配置加载
+    cfg = load_config()
+    init_gateway(cfg)
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
     )
-    uvicorn.run(app, host="0.0.0.0", port=GATEWAY_PORT)
+    uvicorn.run(app, host=cfg.host, port=cfg.port)

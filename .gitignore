@@ -44,6 +44,9 @@ real_api_key.txt
 Thumbs.db
 desktop.ini
 
+# Config (user-specific, contains API keys)
+config.yaml
+
 # Logs
 *.log
 logs/

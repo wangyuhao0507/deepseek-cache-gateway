@@ -1,16 +1,16 @@
 [build-system]
 requires = ["setuptools>=61.0"]
-build-backend = "setuptools.backends._legacy:_Backend"
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "deepseek-cache-gateway"
-version = "0.1.0"
+version = "0.3.0"
 description = "L0/L1 缓存优化的 DeepSeek API 网关 - 最大化前缀缓存命中率，降低延迟和成本"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.9"
 authors = [
-    {name = "Your Name", email = "your@email.com"}
+    {name = "wangyuhao0507", email = "wangyuhao0507@users.noreply.github.com"}
 ]
 keywords = ["deepseek", "cache", "llm", "api-gateway", "optimization"]
 classifiers = [
@@ -28,6 +28,7 @@ dependencies = [
     "fastapi>=0.104.0",
     "uvicorn[standard]>=0.24.0",
     "aiohttp>=3.9.0",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
@@ -37,16 +38,23 @@ dev = [
     "httpx>=0.25.0",
     "ruff>=0.1.0",
 ]
+monitor = [
+    "rich>=13.0.0",
+    "httpx>=0.25.0",
+]
 
 [project.scripts]
 deepseek-gateway = "deepseek_gateway.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/yourusername/deepseek-cache-gateway"
-Repository = "https://github.com/yourusername/deepseek-cache-gateway"
+Homepage = "https://github.com/wangyuhao0507/deepseek-cache-gateway"
+Repository = "https://github.com/wangyuhao0507/deepseek-cache-gateway"
 
 [tool.setuptools.packages.find]
 include = ["deepseek_gateway*"]
+
+[tool.setuptools.package-data]
+deepseek_gateway = ["py.typed"]
 
 [tool.ruff]
 target-version = "py39"
