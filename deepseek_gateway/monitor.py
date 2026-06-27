@@ -150,15 +150,22 @@ def render_adapters(adapters_data: Optional[Dict]) -> str:
     for adp in adapters:
         name = adp.get("name", "?")
         routes = adp.get("routes", [])
+        enabled = adp.get("enabled", True)
 
-        # 名称 + 图标
+        # 名称 + 图标 + 状态
         emoji = "🔄" if name == "responses" else "🤖" if name == "anthropic" else "🔌"
+        status_icon = "🟢" if enabled else "🔴"
         name_label = {"responses": "Codex (Responses API)", "anthropic": "Claude (Messages API)"}.get(name, name)
-        lines.append(f"[bold]{emoji} {name_label}[/bold]")
+
+        if enabled:
+            lines.append(f"[bold]{emoji} {status_icon} {name_label}[/bold]")
+        else:
+            lines.append(f"[dim]{emoji} {status_icon} {name_label} (disabled)[/dim]")
 
         # 路由
         for method, path in routes:
-            lines.append(f"  [green]{method}[/green] [cyan]{path}[/cyan]")
+            color = "green" if enabled else "dim"
+            lines.append(f"  [{color}]{method}[/{color}] [{color}]{path}[/{color}]")
 
         lines.append("")
 

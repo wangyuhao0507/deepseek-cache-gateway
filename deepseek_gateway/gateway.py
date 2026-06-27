@@ -30,6 +30,8 @@ _router_engine: Optional[RouterEngine] = None
 """智能路由引擎实例"""
 _adapter_instances: Dict[str, BaseAdapter] = {}
 """已初始化的适配器实例 {名称: 实例}"""
+_adapter_enabled: Dict[str, bool] = {}
+"""运行时适配器开关状态 {名称: True/False}，可通过 API 动态切换"""
 
 
 def init_gateway(config: GatewayConfig):
@@ -73,15 +75,20 @@ _ADAPTER_ENABLED_MAP = {
 
 def init_adapters(app_instance):
     """发现并注册适配器路由"""
-    global _adapter_instances
+    global _adapter_instances, _adapter_enabled
     cfg = get_config()
     discover_adapters()
 
     for name in list_adapters():
         # 检查是否启用
         config_key = _ADAPTER_ENABLED_MAP.get(name)
-        if config_key and not getattr(cfg, config_key, True):
-            logger.info(f"[Adapter] {name} 已禁用（配置）")
+        enabled = True
+        if config_key:
+            enabled = getattr(cfg, config_key, True)
+        _adapter_enabled[name] = enabled
+
+        if not enabled:
+            logger.info(f"[Adapter] {name} 已禁用（配置），可通过 API 动态开启")
             continue
 
         adapter_cls = get_adapter(name)
@@ -129,6 +136,9 @@ async def _handle_adapter_request(request: Request, adapter: BaseAdapter):
     复用 gateway.py 中的核心管道：
     格式转换 → L0/L1 重排 → 转发 DeepSeek → 格式转回 → 记录指标
     """
+    # 运行时禁用检查
+    if not _adapter_enabled.get(adapter.name, True):
+        raise HTTPException(status_code=404, detail=f"Adapter '{adapter.name}' is disabled")
     cfg = get_config()
     start_time = time.time()
 
@@ -777,17 +787,206 @@ async def router_status():
 
 @app.get("/adapter-status")
 async def adapter_status():
-    """返回已注册的适配器状态"""
-    global _adapter_instances
+    """返回已注册的适配器状态（含运行时开关状态）"""
+    global _adapter_instances, _adapter_enabled
     return {
         "adapters": [
             {
                 "name": name,
+                "enabled": _adapter_enabled.get(name, True),
                 "routes": inst.routes,
             }
             for name, inst in _adapter_instances.items()
         ]
     }
+
+
+@app.post("/adapter/{name}/enable")
+async def adapter_enable(name: str):
+    """运行时开启某个适配器"""
+    global _adapter_enabled
+    if name not in _adapter_instances:
+        raise HTTPException(status_code=404, detail=f"Adapter '{name}' not found")
+    _adapter_enabled[name] = True
+    logger.info(f"[Adapter] {name} 已通过 API 开启")
+    return {"status": "ok", "adapter": name, "enabled": True}
+
+
+@app.post("/adapter/{name}/disable")
+async def adapter_disable(name: str):
+    """运行时关闭某个适配器"""
+    global _adapter_enabled
+    if name not in _adapter_instances:
+        raise HTTPException(status_code=404, detail=f"Adapter '{name}' not found")
+    _adapter_enabled[name] = False
+    logger.info(f"[Adapter] {name} 已通过 API 关闭")
+    return {"status": "ok", "adapter": name, "enabled": False}
+
+
+@app.get("/admin")
+async def admin_page():
+    """Web 管理页面"""
+    global _adapter_instances, _adapter_enabled
+
+    adapters_rows = ""
+    for name, inst in _adapter_instances.items():
+        enabled = _adapter_enabled.get(name, True)
+        label = {"responses": "Codex (Responses API)", "anthropic": "Claude (Messages API)"}.get(name, name)
+        routes_str = ", ".join(f"{m} {p}" for m, p in inst.routes)
+        checked = "checked" if enabled else ""
+        adapters_rows += f"""
+        <div class="adapter-item {'disabled' if not enabled else ''}">
+            <div class="adapter-info">
+                <div class="adapter-name">{label}</div>
+                <div class="adapter-routes">{routes_str}</div>
+            </div>
+            <label class="toggle">
+                <input type="checkbox" class="adapter-toggle" data-adapter="{name}" {checked}>
+                <span class="slider"></span>
+            </label>
+        </div>
+        """
+
+    html = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DeepSeek Cache Gateway - Admin</title>
+    <style>
+        * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #0d1117; color: #c9d1d9; min-height: 100vh;
+            display: flex; flex-direction: column; align-items: center;
+            padding: 40px 20px;
+        }}
+        .container {{ max-width: 680px; width: 100%; }}
+        h1 {{
+            font-size: 24px; font-weight: 600; margin-bottom: 8px;
+            display: flex; align-items: center; gap: 12px;
+        }}
+        h1 span {{ color: #58a6ff; }}
+        .subtitle {{ color: #8b949e; font-size: 14px; margin-bottom: 32px; }}
+        .card {{
+            background: #161b22; border: 1px solid #30363d;
+            border-radius: 12px; padding: 24px; margin-bottom: 16px;
+        }}
+        .card-title {{
+            font-size: 14px; font-weight: 600; color: #8b949e;
+            text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 16px;
+        }}
+        .adapter-item {{
+            display: flex; align-items: center; justify-content: space-between;
+            padding: 16px 0; border-bottom: 1px solid #21262d;
+        }}
+        .adapter-item:last-child {{ border-bottom: none; padding-bottom: 0; }}
+        .adapter-item:first-child {{ padding-top: 0; }}
+        .adapter-item.disabled .adapter-name {{ color: #484f58; }}
+        .adapter-item.disabled .adapter-routes {{ color: #30363d; }}
+        .adapter-name {{ font-size: 16px; font-weight: 500; margin-bottom: 4px; }}
+        .adapter-routes {{ font-size: 13px; color: #8b949e; font-family: monospace; }}
+        .toggle {{ position: relative; display: inline-block; width: 48px; height: 26px; flex-shrink: 0; }}
+        .toggle input {{ opacity: 0; width: 0; height: 0; }}
+        .slider {{
+            position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0;
+            background: #21262d; border-radius: 26px; transition: .3s;
+        }}
+        .slider::before {{
+            content: ""; position: absolute; height: 20px; width: 20px;
+            left: 3px; bottom: 3px; background: #484f58; border-radius: 50%; transition: .3s;
+        }}
+        .toggle input:checked + .slider {{ background: #238636; }}
+        .toggle input:checked + .slider::before {{ transform: translateX(22px); background: #fff; }}
+        .stats-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }}
+        .stat-item {{ text-align: center; padding: 12px; background: #0d1117; border-radius: 8px; }}
+        .stat-value {{ font-size: 24px; font-weight: 600; color: #58a6ff; }}
+        .stat-label {{ font-size: 12px; color: #8b949e; margin-top: 4px; }}
+        .footer {{ text-align: center; color: #484f58; font-size: 12px; margin-top: 32px; }}
+        .toast {{
+            position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
+            background: #238636; color: #fff; padding: 12px 24px; border-radius: 8px;
+            font-size: 14px; opacity: 0; transition: opacity .3s; pointer-events: none;
+        }}
+        .toast.show {{ opacity: 1; }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>
+            <span>⚡</span> DeepSeek Cache Gateway
+        </h1>
+        <div class="subtitle">API 格式适配器管理 — 运行时开关，无需重启</div>
+
+        <div class="card">
+            <div class="card-title">🔌 适配器</div>
+            {adapters_rows}
+        </div>
+
+        <div class="card">
+            <div class="card-title">📊 快速状态</div>
+            <div class="stats-grid">
+                <div class="stat-item">
+                    <div class="stat-value" id="stat-total">-</div>
+                    <div class="stat-label">总请求</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="stat-rate">-</div>
+                    <div class="stat-label">缓存命中率</div>
+                </div>
+            </div>
+        </div>
+
+        <div class="footer">
+            DeepSeek Cache Gateway · 适配器状态实时生效
+        </div>
+    </div>
+
+    <div class="toast" id="toast"></div>
+
+    <script>
+        // 适配器开关
+        document.querySelectorAll('.adapter-toggle').forEach(toggle => {{
+            toggle.addEventListener('change', async function() {{
+                const name = this.dataset.adapter;
+                const action = this.checked ? 'enable' : 'disable';
+                try {{
+                    const resp = await fetch('/adapter/' + name + '/' + action, {{ method: 'POST' }});
+                    if (!resp.ok) throw new Error(await resp.text());
+                    showToast(action === 'enable' ? '已开启 ' + name : '已关闭 ' + name);
+                    // 更新样式
+                    const item = this.closest('.adapter-item');
+                    item.classList.toggle('disabled', !this.checked);
+                }} catch (e) {{
+                    this.checked = !this.checked; // 回滚
+                    showToast('操作失败: ' + e.message, true);
+                }}
+            }});
+        }});
+
+        // 刷新统计
+        async function refreshStats() {{
+            try {{
+                const resp = await fetch('/metrics');
+                const data = await resp.json();
+                document.getElementById('stat-total').textContent = data.total_requests || 0;
+                document.getElementById('stat-rate').textContent = (data.overall_cache_rate || 0).toFixed(1) + '%';
+            }} catch (e) {{}}
+        }}
+        refreshStats();
+        setInterval(refreshStats, 5000);
+
+        function showToast(msg, isError = false) {{
+            const t = document.getElementById('toast');
+            t.textContent = msg;
+            t.style.background = isError ? '#da3633' : '#238636';
+            t.classList.add('show');
+            setTimeout(() => t.classList.remove('show'), 2000);
+        }}
+    </script>
+</body>
+</html>"""
+    return Response(content=html, media_type="text/html")
 
 
 @app.get("/v1/models")
