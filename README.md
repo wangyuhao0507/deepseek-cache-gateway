@@ -1,10 +1,11 @@
 [![Hit Rate](https://img.shields.io/badge/Cache_Hit_Rate-99.9%25-brightgreen)](https://github.com/wangyuhao0507/deepseek-cache-gateway)
 [![Cost Saving](https://img.shields.io/badge/Token_Cost-1/10_of_Original-1e88e5)](https://github.com/wangyuhao0507/deepseek-cache-gateway)
 [![Runtime](https://img.shields.io/badge/TUI_Monitor-Included-4caf50)](https://github.com/wangyuhao0507/deepseek-cache-gateway)
+[![Adapters](https://img.shields.io/badge/API_Adapters-Codex_%2B_Claude-8b5cf6)](https://github.com/wangyuhao0507/deepseek-cache-gateway)
 
 # DeepSeek Cache Gateway
 
-**L0/L1 Prefix Cache Optimizer for DeepSeek API with Real-time Monitor Dashboard**
+**L0/L1 Prefix Cache Optimizer for DeepSeek API — with API Format Adapters + Real-time Monitor Dashboard**
 
 [![Cache Hit Rate: 99.9%](https://img.shields.io/badge/Cache_Hit_Rate-99.9%25-brightgreen)](https://github.com/wangyuhao0507/deepseek-cache-gateway)
 [![Token Cost: ~1/10 of Original](https://img.shields.io/badge/Token_Cost-1/10_of_Original-1e88e5)](https://github.com/wangyuhao0507/deepseek-cache-gateway)
@@ -14,39 +15,53 @@
 
 ## ✨ Features
 
-- **OpenAI-Compatible API**: Drop-in replacement for `base_url` – just change one config line
+### 🚀 Cache Optimization
 - **L0/L1 Cache Reordering**: Automatically reorders messages to maximize DeepSeek prefix cache hit rates (99%+ hit rate in production)
-- **Real-time TUI Dashboard**: Beautiful terminal UI showing cache statistics, hit rate trends, and request history
+- **🔥 Cache Warmup**: Pre-heats cache on startup so the very first request already hits the cache
+- **📄 Config File**: `config.yaml` with environment variable overrides
+
+### 🔌 API Format Adapters <sup>NEW</sup>
+
+Use DeepSeek from tools that weren't designed for it — the gateway translates between API protocols on the fly:
+
+| Adapter | Endpoint | What It Does |
+|---------|----------|-------------|
+| **Responses API** 🟣 | `POST /v1/responses` | Lets **Codex** (`wire_api = "responses"`) use DeepSeek |
+| **Anthropic Messages** 🤖 | `POST /v1/messages` | Lets **Claude clients** use DeepSeek |
+| **OpenAI Chat** ✅ | `POST /v1/chat/completions` | Native format (built-in) |
+
+All adapters get **L0/L1 cache optimization**, **smart routing**, and **unified metrics**.
+
+### 🖥 Management UI
+- **Real-time TUI Dashboard**: Beautiful terminal UI showing cache stats, hit rate trends, and adapter status
+- **Web Admin Panel** 🌐: Open `http://localhost:8080/admin` in your browser — toggle adapters on/off at runtime, no restart needed
+
+### 🔗 Integration
+- **OpenAI-Compatible API**: Drop-in replacement for `base_url` – just change one config line
 - **Auto Key Decryption**: Automatically decrypts API keys from QwenPaw configuration
 - **Smart Format Conversion**: Handles both OpenAI format and AgentScope block format transparently
 - **One-Click Launch**: Single script to start gateway + monitor panel
-- **🔥 Cache Warmup**: Pre-heats cache on startup so the very first request already hits the cache
-- **📄 Config File**: `config.yaml` with environment variable overrides
 - **🔗 Hermes Integration**: One-command auto-link script (`link-hermes.py`)
 - **🖥 `/v1/models` Endpoint**: Compatible with OpenAI clients that check available models
 
 ## 📊 Monitor Dashboard Preview
 
 ```
-┌─────────────────────────────────────────────────────┐
-│  DeepSeek Cache Gateway  v0.3.0 | 2026-05-18 11:30 │
-│                                                     │
-│  ┌─ 📊 Stats ───────────┐  ┌─ 📋 Recent Requests ─┐ │
-│  │                      │  │                       │ │
-│  │ Total Requests: 15   │  │ #  Time    Tokens Hit%│ │
-│  │ Success: 14 / Err: 1 │  │ 1  11:30:1 82K 99.5% │ │
-│  │ Avg Response: 2.94s  │  │ 2  11:29:5 81K 99.6% │ │
-│  │ Recent Hit Rate: 69% │  │ 3  11:28:3 81K 99.8% │ │
-│  │ Overall Hit Rate: 99%│  │ ...                   │ │
-│  │ Prompt Tokens: 573K  │  │                       │ │
-│  │ Cache Hit: 571K      │  │                       │ │
-│  └──────────────────────┘  └───────────────────────┘ │
-│  ┌─ 🎯 Hit Rate Trend ─────────────────────────────┐ │
-│  │ ████████████████████████████████████░░░  99.5%  │ │
-│  │ ████████████████████████████████████░░░░  99.6%  │ │
-│  │ █████████████████████████████████████░░░  98.2%  │ │
-│  └─────────────────────────────────────────────────┘ │
-└─────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────┐
+│  DeepSeek Cache Gateway  v0.3.0  |  2026-06-27 11:30   │
+│                                                         │
+│  ┌─ 📊 Stats ─────────────┐  ┌─ 🕐 Recent Requests ───┐ │
+│  │ Total Requests: 15     │  │ 1  2.9s  82K+1K  99% ✓ │ │
+│  │ Success: 14 / Err: 1   │  │ 2  1.2s  81K+2K  99% ✓ │ │
+│  │ Avg Response: 2.94s    │  │ 3  3.1s  81K+1K  99% ✓ │ │
+│  │ Hit Rate: 99.1%        │  │ ...                     │ │
+│  ├─ 📈 Hit Rate Trend ────┤  ├─ 🔌 API Adapters ──────┤ │
+│  │ ██████████████████ 99% │  │ 🟢 🔄 Codex (Resp.)   │ │
+│  │ ██████████████████ 99% │  │    POST /v1/responses  │ │
+│  │ █████████████████░ 98% │  │ 🟢 🤖 Claude (Msg.)   │ │
+│  └────────────────────────┘  │    POST /v1/messages   │ │
+│                              └─────────────────────────┘ │
+└─────────────────────────────────────────────────────────┘
 ```
 
 ## 🚀 Quick Start
@@ -95,7 +110,103 @@ init_gateway(cfg)
 uvicorn.run(app, host=cfg.host, port=cfg.port)
 ```
 
-## 🔧 Configuration (v0.3.0+)
+### 🖥 Web Admin Panel
+
+Once the gateway is running, open your browser:
+
+👉 **[http://localhost:8080/admin](http://localhost:8080/admin)**
+
+Toggle API adapters on/off at runtime — no restart needed.
+
+## 🔌 API Format Adapters
+
+The gateway can translate between different LLM API protocols, so tools built for other providers can seamlessly use DeepSeek.
+
+### Supported Protocols
+
+| Protocol | Endpoint | Adapter | Typical Users |
+|----------|----------|---------|---------------|
+| OpenAI Chat Completions | `POST /v1/chat/completions` | ✅ Native | Most tools (Hermes, OpenRouter, etc.) |
+| OpenAI Responses API | `POST /v1/responses` | 🔄 Responses | **Codex** (`wire_api = "responses"`) |
+| Anthropic Messages | `POST /v1/messages` | 🤖 Anthropic | Claude CLI, Claude Code, Anthropic SDKs |
+
+### How It Works
+
+```
+                           ┌──────────────────────────┐
+Codex ── POST /v1/responses │                          │
+                           │   API Format Adapters     │
+Claude ── POST /v1/messages │   ↕ Request/Response     │──── DeepSeek API
+                           │     Conversion            │    (OpenAI format)
+Other ── POST /v1/chat/     │                          │
+         completions        │   + L0/L1 Reordering     │
+                           │   + Smart Routing         │
+                           │   + Cache Warmup          │
+                           └──────────────────────────┘
+```
+
+### Usage Examples
+
+#### 🎯 For Codex
+
+Configure Codex++ to point to the gateway:
+
+```toml
+[model_providers.CodexPlusPlus]
+wire_api = "responses"
+base_url = "http://localhost:8080/v1"
+experimental_bearer_token = "sk-your-deepseek-key"
+```
+
+Then Codex will send `POST /v1/responses` requests — the gateway translates them to DeepSeek Chat Completions, applies cache optimization, and translates responses back.
+
+#### 🎯 For Claude Clients
+
+Point any Anthropic-compatible client to the gateway:
+
+```bash
+# Claude Code CLI
+ANTHROPIC_BASE_URL=http://localhost:8080 \
+ANTHROPIC_API_KEY=sk-your-deepseek-key \
+claude
+
+# Or via config
+export ANTHROPIC_BASE_URL="http://localhost:8080"
+```
+
+> **Note**: Model names in requests (e.g. `"claude-sonnet-4-20250514"`) are handled by the **Router** — configure routing rules in `config.yaml` to map them to DeepSeek models.
+
+### Runtime Management
+
+Toggle adapters on/off **without restarting** the gateway:
+
+**Web Admin Panel** 🌐: Open [http://localhost:8080/admin](http://localhost:8080/admin) in your browser
+
+**Or via API:**
+```bash
+# Disable Codex adapter
+curl -X POST http://localhost:8080/adapter/responses/disable
+
+# Re-enable
+curl -X POST http://localhost:8080/adapter/responses/enable
+
+# Check status
+curl http://localhost:8080/adapter-status
+```
+
+### Configuration
+
+```yaml
+adapters:
+  responses: true      # POST /v1/responses (Codex)
+  anthropic: true      # POST /v1/messages (Claude)
+```
+
+Or use environment variables:
+```bash
+export ADAPTER_RESPONSES_ENABLED=true
+export ADAPTER_ANTHROPIC_ENABLED=true
+```
 
 Configuration priority: **Environment variables > config.yaml > Defaults**
 
@@ -120,6 +231,10 @@ warmup:
   system_prompt: ""                    # Custom warmup prompt (empty = default)
   interval: 240                        # Auto-refresh interval (sec), 0 = off
 
+adapters:
+  responses: true                      # POST /v1/responses (Codex) 🔌
+  anthropic: true                      # POST /v1/messages (Claude) 🔌
+
 daemon: false                          # Headless mode
 ```
 
@@ -132,6 +247,8 @@ daemon: false                          # Headless mode
 | `DEEPSEEK_API_URL` | Upstream URL |
 | `MONITOR_SAMPLE_RATE` | Sampling rate |
 | `WARMUP_ENABLED` | `true` / `false` |
+| `ADAPTER_RESPONSES_ENABLED` | Enable Responses API adapter |
+| `ADAPTER_ANTHROPIC_ENABLED` | Enable Anthropic Messages adapter |
 
 ## 🔥 Cache Warmup
 
@@ -162,16 +279,30 @@ python link-hermes.py --status
 ## 🏗️ Architecture
 
 ```
-┌─────────────┐     ┌──────────────────────┐     ┌─────────────────┐
-│  Hermes /   │────▶│  Cache Gateway       │────▶│   DeepSeek API  │
-│  Client     │◀────│  :8080               │◀────│                 │
-└─────────────┘     └──────────────────────┘     └─────────────────┘
-                          │
-                          ▼
-                   ┌─────────────┐
-                   │ TUI Monitor │
-                   │  /metrics   │
-                   └─────────────┘
+                           ┌───────────────────────────────┐
+                           │     DeepSeek Cache Gateway    │
+                           │                               │
+  Codex ───── /v1/responses │  ┌─────────────────────┐      │
+                           │  │ Responses Adapter    │      │
+  Claude ──── /v1/messages │  ├─────────────────────┤      │────▶ DeepSeek API
+                           │  │ Anthropic Adapter   │      │     (OpenAI format)
+  Hermes ──── /v1/chat/    │  ├─────────────────────┤      │
+              completions  │  │ Chat Completions    │      │
+                           │  └──────────┬──────────┘      │
+                           │             │                  │
+                           │    ┌────────┴────────┐        │
+                           │    │ L0/L1 Reordering │        │
+                           │    ├─────────────────┤        │
+                           │    │ Smart Router    │        │
+                           │    ├─────────────────┤        │
+                           │    │ Cache Warmup    │        │
+                           │    └─────────────────┘        │
+                           │                               │
+                           │  ┌─────────────────────────┐  │
+                           │  │ TUI Monitor  /metrics   │  │
+                           │  │ Web Admin   /admin      │  │
+                           │  └─────────────────────────┘  │
+                           └───────────────────────────────┘
 ```
 
 ### L0/L1 Cache Reordering Strategy
@@ -212,12 +343,18 @@ deepseek-cache-gateway/
 ├── 启动Gateway.bat                  # Windows one-click launcher
 ├── deepseek_gateway/
 │   ├── __init__.py                  # Version: 0.3.0
-│   ├── config.py                    # Configuration loader (NEW)
-│   ├── gateway.py                   # Core: FastAPI server + cache warmup
+│   ├── config.py                    # Configuration loader
+│   ├── gateway.py                   # Core: FastAPI server + cache warmup + adapters
 │   ├── monitor.py                   # Rich TUI dashboard
 │   ├── launch.py                    # Unified launcher (auto-cleanup)
 │   ├── reorder.py                   # L0/L1 cache optimization algorithm
-│   └── cli.py                       # CLI entry point
+│   ├── router.py                    # Smart routing engine
+│   ├── cli.py                       # CLI entry point
+│   └── adapters/                    # 🔌 API format adapters
+│       ├── __init__.py              #   Registry + discovery
+│       ├── base.py                  #   BaseAdapter abstract class
+│       ├── responses.py             #   OpenAI Responses API ↔ DeepSeek
+│       └── anthropic.py             #   Anthropic Messages API ↔ DeepSeek
 ├── start_gateway.py                 # Smart starter (decrypts API keys)
 ├── diagnose_gateway.py              # Diagnostic test tool
 ├── verify_reorder.py                # Reorder verification tool
