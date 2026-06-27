@@ -42,6 +42,17 @@ def fetch_metrics() -> Optional[Dict[str, Any]]:
     return None
 
 
+def fetch_adapters() -> Optional[Dict[str, Any]]:
+    """Fetch adapter status from gateway"""
+    try:
+        resp = httpx.get(f"{GATEWAY_URL}/adapter-status", timeout=3.0)
+        if resp.status_code == 200:
+            return resp.json()
+    except Exception:
+        pass
+    return None
+
+
 def format_uptime(seconds: float) -> str:
     seconds = int(seconds)
     h, m, s = seconds // 3600, (seconds % 3600) // 60, seconds % 60
@@ -126,7 +137,32 @@ def render_recent(metrics: Optional[Dict]) -> str:
     return "\n".join(lines) if lines else "[dim]No requests yet[/]"
 
 
-def render_hitrate_bars(metrics: Optional[Dict]) -> str:
+def render_adapters(adapters_data: Optional[Dict]) -> str:
+    """渲染适配器状态面板"""
+    if not adapters_data:
+        return "[dim]Connecting...[/]"
+
+    adapters = adapters_data.get("adapters", [])
+    if not adapters:
+        return "[dim]No adapters active[/]"
+
+    lines = []
+    for adp in adapters:
+        name = adp.get("name", "?")
+        routes = adp.get("routes", [])
+
+        # 名称 + 图标
+        emoji = "🔄" if name == "responses" else "🤖" if name == "anthropic" else "🔌"
+        name_label = {"responses": "Codex (Responses API)", "anthropic": "Claude (Messages API)"}.get(name, name)
+        lines.append(f"[bold]{emoji} {name_label}[/bold]")
+
+        # 路由
+        for method, path in routes:
+            lines.append(f"  [green]{method}[/green] [cyan]{path}[/cyan]")
+
+        lines.append("")
+
+    return "\n".join(lines) if lines else "[dim]No adapters active[/]"
     recent = metrics.get("recent_requests", []) if metrics else []
     
     if not recent:
@@ -147,7 +183,7 @@ def render_hitrate_bars(metrics: Optional[Dict]) -> str:
     return "\n".join(bars)
 
 
-def build_full_layout(metrics: Optional[Dict]) -> Layout:
+def build_full_layout(metrics: Optional[Dict], adapters_data: Optional[Dict] = None) -> Layout:
     layout = Layout()
     layout.split(
         Layout(name="header", size=3),
@@ -158,11 +194,12 @@ def build_full_layout(metrics: Optional[Dict]) -> Layout:
         Layout(name="right", ratio=1),
     )
     layout["left"].split(
-        Layout(Panel(render_stats(metrics), title="[bold]Stats[/]", border_style="cyan", padding=(1,2)), name="stats"),
-        Layout(Panel(render_hitrate_bars(metrics), title="[bold]Hit Rate Trend[/]", border_style="magenta", padding=(1,2)), name="bar"),
+        Layout(Panel(render_stats(metrics), title="[bold]📊 Stats[/]", border_style="cyan", padding=(1,2)), name="stats"),
+        Layout(Panel(render_hitrate_bars(metrics), title="[bold]📈 Hit Rate Trend[/]", border_style="magenta", padding=(1,2)), name="bar"),
     )
     layout["right"].split(
-        Layout(Panel(render_recent(metrics), title="[bold]Recent Requests (last 10)[/]", border_style="yellow", padding=(1,2)), name="recent"),
+        Layout(Panel(render_recent(metrics), title="[bold]🕐 Recent Requests (last 10)[/]", border_style="yellow", padding=(1,2)), name="recent"),
+        Layout(Panel(render_adapters(adapters_data), title="[bold]🔌 API Adapters[/]", border_style="green", padding=(1,2)), name="adapters"),
     )
     
     header_text = render_header(metrics)
@@ -194,7 +231,8 @@ def main():
         while True:
             try:
                 metrics = fetch_metrics()
-                layout = build_full_layout(metrics)
+                adapters_data = fetch_adapters()
+                layout = build_full_layout(metrics, adapters_data)
                 live.update(layout)
             except KeyboardInterrupt:
                 break
