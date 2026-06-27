@@ -53,6 +53,12 @@ class GatewayConfig:
     router_models: list = field(default_factory=list)
     router_rules: list = field(default_factory=list)
 
+    # Adapters (API 格式转换)
+    adapter_responses_enabled: bool = True
+    """启用 Responses API 适配器 (/v1/responses)，供 Codex 使用"""
+    adapter_anthropic_enabled: bool = True
+    """启用 Anthropic Messages 适配器 (/v1/messages)，供 Claude 客户端使用"""
+
     @classmethod
     def default(cls) -> "GatewayConfig":
         return cls()
@@ -72,6 +78,8 @@ def _merge_env(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "WARMUP_INTERVAL":    ("warmup_interval", int),
         "ROUTER_ENABLED":     ("router_enabled", lambda v: v.lower() in ("1", "true", "yes")),
         "ROUTER_DEFAULT_MODEL": ("router_default_model", str),
+        "ADAPTER_RESPONSES_ENABLED": ("adapter_responses_enabled", lambda v: v.lower() in ("1", "true", "yes")),
+        "ADAPTER_ANTHROPIC_ENABLED": ("adapter_anthropic_enabled", lambda v: v.lower() in ("1", "true", "yes")),
     }
     for env_key, (cfg_key, cast_fn) in env_map.items():
         val = os.environ.get(env_key)
@@ -109,14 +117,16 @@ def load_config(path: Optional[str] = None) -> GatewayConfig:
                 break
 
     router_raw: Dict[str, Any] = {}
+    adapters_raw: Dict[str, Any] = {}
 
     if found_path and found_path.exists():
         try:
             import yaml
             with open(found_path, "r", encoding="utf-8") as f:
                 file_cfg = yaml.safe_load(f) or {}
-            # 先取出 router 块（不参与展平）
+            # 先取出 router / adapters 块（不参与展平）
             router_raw = file_cfg.pop("router", {})
+            adapters_raw = file_cfg.pop("adapters", {})
 
             # 展平其余嵌套 dict → 扁平 key
             for section, values in file_cfg.items():
@@ -142,6 +152,11 @@ def load_config(path: Optional[str] = None) -> GatewayConfig:
     if isinstance(router_raw, dict):
         for k, v in router_raw.items():
             cfg_dict[f"router_{k}"] = v
+
+    # ── 3b. 将嵌套的 adapters 配置映射到扁平字段 ──────────
+    if isinstance(adapters_raw, dict):
+        for k, v in adapters_raw.items():
+            cfg_dict[f"adapter_{k}"] = v
 
     # ── 4. 合并到 dataclass ────────────────────────────────
     defaults = asdict(GatewayConfig.default())

@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .reorder import reorder_messages, compute_cache_key
 from .config import GatewayConfig, load_config
 from .router import RouterEngine, router_from_config
+from .adapters import BaseAdapter, discover_adapters, get_adapter, list_adapters
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,8 @@ _global_config: Optional[GatewayConfig] = None
 """模块级全局配置，由 init_gateway() 设置，方便外部直接导入 app 时使用"""
 _router_engine: Optional[RouterEngine] = None
 """智能路由引擎实例"""
+_adapter_instances: Dict[str, BaseAdapter] = {}
+"""已初始化的适配器实例 {名称: 实例}"""
 
 
 def init_gateway(config: GatewayConfig):
@@ -59,6 +62,322 @@ def get_router() -> RouterEngine:
 def get_config() -> GatewayConfig:
     assert _global_config is not None, "请先调用 init_gateway(config)"
     return _global_config
+
+
+# ── 适配器初始化 ────────────────────────────────────────────
+_ADAPTER_ENABLED_MAP = {
+    "responses": "adapter_responses_enabled",
+    "anthropic": "adapter_anthropic_enabled",
+}
+
+
+def init_adapters(app_instance):
+    """发现并注册适配器路由"""
+    global _adapter_instances
+    cfg = get_config()
+    discover_adapters()
+
+    for name in list_adapters():
+        # 检查是否启用
+        config_key = _ADAPTER_ENABLED_MAP.get(name)
+        if config_key and not getattr(cfg, config_key, True):
+            logger.info(f"[Adapter] {name} 已禁用（配置）")
+            continue
+
+        adapter_cls = get_adapter(name)
+        if not adapter_cls:
+            continue
+
+        try:
+            instance = adapter_cls()
+            _adapter_instances[name] = instance
+
+            for method, path in instance.routes:
+                _register_adapter_route(app_instance, method, path, instance)
+                logger.info(f"[Adapter] 注册路由: {method} {path} → {name}")
+
+            instance.on_startup(app_instance)
+            logger.info(f"[Adapter] {name} 初始化完成")
+        except Exception as e:
+            logger.error(f"[Adapter] {name} 初始化失败: {e}", exc_info=True)
+
+
+def _register_adapter_route(app, method: str, path: str, adapter: BaseAdapter):
+    """为适配器注册 FastAPI 路由"""
+    from fastapi import Request as FastAPIRequest
+
+    async def endpoint(request: FastAPIRequest):
+        return await _handle_adapter_request(request, adapter)
+
+    endpoint.__name__ = f"adapter_{adapter.name}_{method.lower().replace('/', '_')}"
+    endpoint.__qualname__ = endpoint.__name__
+
+    if method.upper() == "POST":
+        app.post(path)(endpoint)
+    elif method.upper() == "GET":
+        app.get(path)(endpoint)
+    elif method.upper() == "PUT":
+        app.put(path)(endpoint)
+    elif method.upper() == "DELETE":
+        app.delete(path)(endpoint)
+
+
+async def _handle_adapter_request(request: Request, adapter: BaseAdapter):
+    """
+    通用适配器请求处理器。
+
+    复用 gateway.py 中的核心管道：
+    格式转换 → L0/L1 重排 → 转发 DeepSeek → 格式转回 → 记录指标
+    """
+    cfg = get_config()
+    start_time = time.time()
+
+    try:
+        body = await request.json()
+    except Exception as e:
+        logger.error(f"[{adapter.name}] JSON 解析失败: {e}")
+        raise HTTPException(status_code=400, detail=f"Invalid JSON: {e}")
+
+    # ── 1. 请求格式转换 ──────────────────────────────────
+    ds_body = adapter.to_deepseek_request(body)
+    original_messages = ds_body.get("messages", [])
+    tools = ds_body.get("tools")
+    is_stream = ds_body.get("stream", False)
+
+    logger.info(
+        f"[{adapter.name}] 收到请求: msgs={len(original_messages)}, "
+        f"tools={'yes' if tools else 'no'}, stream={is_stream}"
+    )
+
+    # ── 2. 智能路由 ──────────────────────────────────────
+    router = get_router()
+    target_model = router.route(ds_body)
+    original_client_model = body.get("model", "")
+
+    if target_model == "__blocked__":
+        logger.warning(f"[{adapter.name}] 请求被路由规则阻止")
+        raise HTTPException(status_code=403, detail="Request blocked by routing rule")
+
+    # 确定目标 API 地址和 Key
+    target_api_key = cfg.api_key
+    target_api_url = cfg.api_url
+
+    for m in router.config.models:
+        if m.name == target_model:
+            if m.api_key:
+                target_api_key = m.api_key
+            if m.api_url:
+                target_api_url = m.api_url
+            break
+
+    ds_body["model"] = target_model
+    logger.info(
+        f"[{adapter.name}] {original_client_model or 'auto'} → {target_model}"
+    )
+
+    # ── 3. L0/L1 重排 ───────────────────────────────────
+    cache_key = compute_cache_key(original_messages, tools) if _should_sample() else None
+    reordered_messages = reorder_messages(original_messages, tools)
+    ds_body["messages"] = reordered_messages
+
+    # ── 4. 构建请求头并转发 ─────────────────────────────
+    # 先让适配器转换请求头，再覆盖关键字段
+    upstream_headers = adapter.to_deepseek_headers(dict(request.headers))
+    upstream_headers["Authorization"] = f"Bearer {target_api_key}"
+    upstream_headers["Content-Type"] = "application/json"
+
+    timeout = aiohttp.ClientTimeout(total=300, connect=30)
+    session = aiohttp.ClientSession(timeout=timeout)
+
+    try:
+        resp = await session.post(
+            target_api_url,
+            json=ds_body,
+            headers=upstream_headers,
+        )
+
+        if resp.status != 200:
+            error_body = await resp.text()
+            logger.error(f"[{adapter.name}] {target_model} 返回错误 {resp.status}: {error_body[:200]}")
+            router.report_failure(target_model)
+            await session.close()
+
+            # 返回适配器格式的错误
+            err_resp = adapter.get_error_response(resp.status, error_body[:500])
+            return Response(
+                content=json.dumps(err_resp, ensure_ascii=False),
+                status_code=resp.status,
+                media_type="application/json",
+            )
+
+        # ── 5. 响应处理 ─────────────────────────────────
+        if is_stream:
+            # 流式：逐块转换
+            adapter_state = {"has_started": False}
+            generator = _adapter_stream_generator(
+                resp, start_time, cache_key, session,
+                target_model, router, adapter, body, adapter_state,
+            )
+            return StreamingResponse(
+                generator,
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                    "X-Cache-Key": cache_key or "",
+                    "X-Routed-Model": target_model,
+                    "X-Adapter": adapter.name,
+                }
+            )
+        else:
+            # 非流式：读取完整响应 → 转换 → 返回
+            response_body = await resp.read()
+            elapsed = time.time() - start_time
+            await session.close()
+
+            router.report_success(target_model)
+
+            deepseek_data = json.loads(response_body)
+            external_data = adapter.to_external_response(deepseek_data, body)
+
+            # 记录指标
+            usage = deepseek_data.get("usage", {})
+            prompt_tokens = usage.get("prompt_tokens", 0)
+            completion_tokens = usage.get("completion_tokens", 0)
+            cache_hit_tokens = usage.get("prompt_cache_hit_tokens", 0)
+
+            metrics_store.record(
+                status="ok",
+                elapsed=elapsed,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                cache_hit_tokens=cache_hit_tokens,
+            )
+
+            logger.info(
+                f"[{adapter.name}] 完成: time={elapsed:.2f}s | "
+                f"tokens={prompt_tokens}+{completion_tokens} | "
+                f"cache_hit={cache_hit_tokens}"
+            )
+
+            return Response(
+                content=json.dumps(external_data, ensure_ascii=False),
+                status_code=200,
+                media_type="application/json",
+                headers={
+                    "X-Response-Time": f"{elapsed:.3f}s",
+                    "X-Cache-Key": cache_key or "",
+                    "X-Routed-Model": target_model,
+                    "X-Adapter": adapter.name,
+                }
+            )
+
+    except aiohttp.ClientError as e:
+        await session.close()
+        router.report_failure(target_model)
+        logger.error(f"[{adapter.name}] 转发失败 ({target_model}): {e}")
+        err_resp = adapter.get_error_response(502, f"Upstream error: {str(e)}")
+        return Response(
+            content=json.dumps(err_resp, ensure_ascii=False),
+            status_code=502,
+            media_type="application/json",
+        )
+    except HTTPException:
+        await session.close()
+        raise
+    except Exception as e:
+        await session.close()
+        router.report_failure(target_model)
+        logger.error(f"[{adapter.name}] 未知错误: {e}", exc_info=True)
+        err_resp = adapter.get_error_response(500, f"Internal error: {str(e)}")
+        return Response(
+            content=json.dumps(err_resp, ensure_ascii=False),
+            status_code=500,
+            media_type="application/json",
+        )
+
+
+async def _adapter_stream_generator(
+    response, start_time: float, cache_key: Optional[str],
+    session, model_name: str, router, adapter: BaseAdapter,
+    original_body: dict, state: dict,
+):
+    """
+    流式响应生成器：逐块读取 DeepSeek SSE → 转为目标格式 SSE。
+    """
+    buffer = ""
+    full_text = ""
+    try:
+        async for raw_chunk in response.content.iter_any():
+            chunk_str = raw_chunk.decode("utf-8", errors="replace")
+            buffer += chunk_str
+            full_text += chunk_str
+
+            # 逐行解析 SSE
+            lines = chunk_str.split("\n")
+            for line in lines:
+                if line.startswith("data: ") and line != "data: [DONE]":
+                    try:
+                        chunk_data = json.loads(line[6:])
+                        external_event = adapter.to_external_stream_chunk(chunk_data, original_body)
+                        if external_event:
+                            yield (external_event + "\n").encode("utf-8")
+                    except json.JSONDecodeError:
+                        continue
+                    except Exception as e:
+                        logger.debug(f"[{adapter.name}] 流式转换错误: {e}")
+                        continue
+
+        elapsed = time.time() - start_time
+        if router:
+            router.report_success(model_name)
+
+        # 从 buffer 中解析 usage
+        try:
+            for line in reversed(buffer.strip().split("\n")):
+                if line.startswith("data: ") and line != "data: [DONE]":
+                    last_data = json.loads(line[6:])
+                    usage = last_data.get("usage", {})
+                    if usage:
+                        prompt_tokens = usage.get("prompt_tokens", 0)
+                        completion_tokens = usage.get("completion_tokens", 0)
+                        cache_hit_tokens = usage.get("prompt_cache_hit_tokens", 0)
+                        metrics_store.record(
+                            status="ok",
+                            elapsed=elapsed,
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=completion_tokens,
+                            cache_hit_tokens=cache_hit_tokens,
+                        )
+                        logger.info(
+                            f"[{adapter.name}-Stream] 完成: time={elapsed:.2f}s | "
+                            f"tokens={prompt_tokens}+{completion_tokens} | "
+                            f"cache_hit={cache_hit_tokens}"
+                        )
+                        break
+        except Exception:
+            pass
+
+        logger.info(f"[{adapter.name}] 流式响应正常结束: 耗时 {elapsed:.2f}s")
+
+    except aiohttp.ClientError as e:
+        if router:
+            router.report_failure(model_name)
+        logger.warning(f"[{adapter.name}] 流式传输中断: {e}")
+    except Exception as e:
+        if router:
+            router.report_failure(model_name)
+        logger.error(f"[{adapter.name}] 流式传输错误: {e}", exc_info=True)
+    finally:
+        try:
+            response.release()
+        except:
+            pass
+        try:
+            await session.close()
+        except:
+            pass
 
 
 # ── 指标存储 ────────────────────────────────────────────────
@@ -384,6 +703,12 @@ async def on_startup():
 
     cfg = get_config()
 
+    # 初始化适配器
+    try:
+        init_adapters(app)
+    except Exception as e:
+        logger.warning(f"[Adapter] 初始化异常: {e}")
+
     # 预热
     if cfg.warmup_enabled:
         await warmup_cache()
@@ -447,6 +772,21 @@ async def router_status():
             }
             for r in router.config.rules
         ],
+    }
+
+
+@app.get("/adapter-status")
+async def adapter_status():
+    """返回已注册的适配器状态"""
+    global _adapter_instances
+    return {
+        "adapters": [
+            {
+                "name": name,
+                "routes": inst.routes,
+            }
+            for name, inst in _adapter_instances.items()
+        ]
     }
 
 
